@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Blood: check",
+      "type": "process",
+      "command": "blood",
+      "args": ["check"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Blood: test",
+      "type": "process",
+      "command": "blood",
+      "args": ["test"],
+      "problemMatcher": []
+    }
+  ]
+}
