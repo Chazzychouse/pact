@@ -1,0 +1,387 @@
+namespace pact
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JobState {
+    Pending
+    InFlight
+    Delivered
+    DeadLetter
+}
+
+pub fn JobState.as_str(s: JobState) -> str {
+    match s {
+        .Pending => "pending"
+        .InFlight => "in_flight"
+        .Delivered => "delivered"
+        .DeadLetter => "dead_letter"
+    }
+}
+
+pub fn JobState.parse(raw: str) -> JobState fails { PactError } {
+    match raw {
+        "pending" => .Pending
+        "in_flight" => .InFlight
+        "delivered" => .Delivered
+        "dead_letter" => .DeadLetter
+        _ => fail .InvalidState { detail: "unknown job state: $raw" }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircuitStatus {
+    Closed
+    Open
+    HalfOpen
+}
+
+pub fn CircuitStatus.as_str(s: CircuitStatus) -> str {
+    match s {
+        .Closed => "closed"
+        .Open => "open"
+        .HalfOpen => "half_open"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttemptOutcome {
+    Delivered
+    HttpRetryable
+    HttpPermanent
+    Timeout
+    TransportError
+    RateLimited
+    CircuitOpen
+}
+
+pub fn AttemptOutcome.as_str(o: AttemptOutcome) -> str {
+    match o {
+        .Delivered => "delivered"
+        .HttpRetryable => "http_retryable"
+        .HttpPermanent => "http_permanent"
+        .Timeout => "timeout"
+        .TransportError => "transport_error"
+        .RateLimited => "rate_limited"
+        .CircuitOpen => "circuit_open"
+    }
+}
+
+@derive(Eq, Show)
+pub enum PactError {
+    NotFound { detail: str }
+    InvalidInput { detail: str }
+    InvalidState { detail: str }
+    Storage { detail: str }
+    Transport { detail: str }
+}
+
+impl http.Status for PactError {
+    fn status(e: PactError) -> u16 {
+        match e {
+            .NotFound { .. } => 404
+            .InvalidInput { .. } => 400
+            .InvalidState { .. } => 409
+            .Storage { .. } => 500
+            .Transport { .. } => 502
+        }
+    }
+}
+
+pub fn storage_err(e: sql.Error) -> PactError {
+    .Storage { detail: "$e" }
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Endpoint {
+    pub id: i64
+    pub name: str
+    pub url: str
+    pub rate_per_sec: i64
+    pub burst: i64
+    pub max_attempts: i64
+    pub base_backoff_ms: i64
+    pub max_backoff_ms: i64
+    pub timeout_ms: i64
+    pub cb_failure_threshold: i64
+    pub cb_open_ms: i64
+    pub created_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateEndpointReq {
+    pub name: str
+    pub url: str
+    pub rate_per_sec: i64 = 10
+    pub burst: i64 = 20
+    pub max_attempts: i64 = 5
+    pub base_backoff_ms: i64 = 500
+    pub max_backoff_ms: i64 = 30_000
+    pub timeout_ms: i64 = 5_000
+    pub cb_failure_threshold: i64 = 3
+    pub cb_open_ms: i64 = 10_000
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Job {
+    pub id: i64
+    pub endpoint_id: i64
+    pub idempotency_key: str
+    pub event_type: str
+    pub payload: str
+    pub state: str
+    pub attempts: i64
+    pub max_attempts: i64
+    pub next_attempt_at_ms: i64
+    pub lease_until_ms: i64
+    pub last_status: i64
+    pub last_error: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+    pub delivered_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueReq {
+    pub endpoint_id: i64
+    pub idempotency_key: str
+    pub event_type: str
+    pub payload: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueResp {
+    pub job: Job
+    pub created: bool
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Attempt {
+    pub id: i64
+    pub job_id: i64
+    pub attempt_no: i64
+    pub outcome: str
+    pub http_status: i64
+    pub detail: str
+    pub started_at_ms: i64
+    pub duration_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobDetail {
+    pub job: Job
+    pub attempts: Vec<Attempt>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Stats {
+    pub endpoints: i64
+    pub pending: i64
+    pub in_flight: i64
+    pub delivered: i64
+    pub dead_letter: i64
+    pub total_attempts: i64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ReplayAllResp {
+    pub replayed: u64
+}
+
+
+pub struct DispatchRequest {
+    pub job_id: i64
+    pub attempt_no: i64
+    pub url: str
+    pub event_type: str
+    pub idempotency_key: str
+    pub payload: str
+    pub timeout_ms: u64
+    pub now_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum DispatchResult {
+    Http { status: u16, latency_ms: u64, detail: str }
+    Timeout { latency_ms: u64 }
+    Transport { detail: str, latency_ms: u64 }
+}
+
+/// Outbound delivery effect seam. Swap `Deliver.Http` for `Deliver.Chaos` or custom test layers.
+pub service Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult
+}
+
+/// Real HTTP POST delivery layer backed by Blood's `http.Client`.
+pub layer Deliver.Http: Deliver needs { http.Client, std.sys.Clock } {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        let start_ns = std.sys.Clock.now()
+        let built = try {
+            let r0 = http.ClientRequest.post(req.url)
+                .with_json_body(req.payload)
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: req.timeout_ms
+                    headers_ms: req.timeout_ms
+                    total_ms: req.timeout_ms
+                    idle_ms: req.timeout_ms
+                })
+            let r1 = r0.with_header("X-Pact-Event", req.event_type)?
+            r1.with_header("X-Pact-Idempotency-Key", req.idempotency_key)?
+        } catch {
+            e => return .Transport { detail: "invalid request header: $e", latency_ms: 0 }
+        }
+        try {
+            let resp = http.Client.execute(built)?
+            let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+            .Http { status: resp.status, latency_ms: elapsed_ms, detail: "" }
+        } catch {
+            http.ClientError.Request { kind, .. } => {
+                let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+                match kind {
+                    .Timeout { .. } => .Timeout { latency_ms: elapsed_ms }
+                    other => .Transport { detail: "$other", latency_ms: elapsed_ms }
+                }
+            }
+            http.ClientError.Response { status, kind, .. } => {
+                let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+                .Http { status, latency_ms: elapsed_ms, detail: "$kind" }
+            }
+        }
+    }
+}
+
+/// Stateless delivery layer that always succeeds with 200 OK.
+pub layer Deliver.AlwaysOk: Deliver {
+    fn send(_req: DispatchRequest) -> DispatchResult {
+        .Http { status: 200, latency_ms: 5, detail: "" }
+    }
+}
+
+/// Fault-injection parameters for high-speed virtual-time simulation.
+@derive(Eq, Show)
+pub struct ChaosConfig {
+    pub seed: u64 = 1
+    pub base_latency_ms: u64 = 15
+    pub jitter_latency_ms: u64 = 25
+    /// Probability in `[0, 100]` of returning HTTP 503 Service Unavailable.
+    pub fail_503_pct: u64 = 0
+    /// Probability in `[0, 100]` of returning HTTP 429 Too Many Requests.
+    pub fail_429_pct: u64 = 0
+    /// Probability in `[0, 100]` of returning permanent HTTP 400 Bad Request.
+    pub fail_400_pct: u64 = 0
+    /// Probability in `[0, 100]` of timing out.
+    pub timeout_pct: u64 = 0
+    /// Optional downstream outage window `[outage_start_ms, outage_end_ms)`.
+    pub outage_start_ms: u64 = 0
+    pub outage_end_ms: u64 = 0
+}
+
+/// Pure deterministic fault-injection delivery layer (zero sockets, zero sleeps).
+pub layer Deliver.Chaos(config: ChaosConfig): Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        let h0 = mix4(config.seed, req.job_id.to_u64(), req.attempt_no.to_u64(), req.now_ms)
+        let latency = config.base_latency_ms + if config.jitter_latency_ms > 0 { h0 % (config.jitter_latency_ms + 1) } else { 0 }
+
+        if config.outage_end_ms > config.outage_start_ms && req.now_ms >= config.outage_start_ms && req.now_ms < config.outage_end_ms {
+            return .Http { status: 503, latency_ms: latency, detail: "simulated downstream outage" }
+        }
+
+        let roll = mix64(h0 ^ 0xD1B5_4A32_D192_ED03) % 100
+        let c1 = config.timeout_pct
+        let c2 = c1 + config.fail_503_pct
+        let c3 = c2 + config.fail_429_pct
+        let c4 = c3 + config.fail_400_pct
+        if roll < c1 {
+            .Timeout { latency_ms: req.timeout_ms }
+        } else if roll < c2 {
+            .Http { status: 503, latency_ms: latency, detail: "simulated 503" }
+        } else if roll < c3 {
+            .Http { status: 429, latency_ms: latency, detail: "simulated 429" }
+        } else if roll < c4 {
+            .Http { status: 400, latency_ms: latency, detail: "simulated permanent 400" }
+        } else {
+            .Http { status: 200, latency_ms: latency, detail: "" }
+        }
+    }
+}
+
+
+/// Typed HTTP ingest & management API.
+/// `@derive(http.Api)` generates router (`PactApi.Http.App`), typed client (`PactApi.Http.Client`),
+/// and OpenAPI schema (`PactApi.Http.contract().openapi()`) from this single source of truth.
+@derive(http.Api)
+pub service PactApi {
+    @http.post(path: "/endpoints", status: 201)
+    @http.body(req)
+    fn create_endpoint(req: CreateEndpointReq) -> Endpoint fails { PactError }
+
+    @http.get(path: "/endpoints")
+    fn list_endpoints() -> Vec<Endpoint> fails { PactError }
+
+    @http.post(path: "/events", status: 201)
+    @http.body(req)
+    fn enqueue_event(req: EnqueueReq) -> EnqueueResp fails { PactError }
+
+    @http.get(path: "/jobs/{id}")
+    fn get_job(id: i64) -> JobDetail fails { PactError }
+
+    @http.get(path: "/dlq")
+    fn list_dlq() -> Vec<Job> fails { PactError }
+
+    @http.post(path: "/dlq/{id}/replay")
+    fn replay_dlq(id: i64) -> Job fails { PactError }
+
+    @http.post(path: "/dlq/replay-all")
+    fn replay_all_dlq() -> ReplayAllResp fails { PactError }
+
+    @http.get(path: "/stats")
+    fn stats() -> Stats fails { PactError }
+}
+
+priv fn now_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        std.sys.Clock.now() / 1_000_000
+    } else {
+        (ts.ns / 1_000_000).to_u64()
+    }
+}
+
+/// Live service layer backing `PactApi` with SQLite (`sql.Db`) and `std.sys.Clock`.
+pub layer PactApi.Live: PactApi needs { sql.Db, std.sys.Clock } {
+    fn create_endpoint(req: CreateEndpointReq) -> Endpoint fails { PactError } {
+        pact.create_endpoint(req, now_wall_ms())?
+    }
+
+    fn list_endpoints() -> Vec<Endpoint> fails { PactError } {
+        pact.list_endpoints()?
+    }
+
+    fn enqueue_event(req: EnqueueReq) -> EnqueueResp fails { PactError } {
+        pact.enqueue_job(req, now_wall_ms())?
+    }
+
+    fn get_job(id: i64) -> JobDetail fails { PactError } {
+        pact.get_job_detail(id)?
+    }
+
+    fn list_dlq() -> Vec<Job> fails { PactError } {
+        pact.list_dlq(.None, 100)?
+    }
+
+    fn replay_dlq(id: i64) -> Job fails { PactError } {
+        pact.replay_dlq_job(id, now_wall_ms())?
+    }
+
+    fn replay_all_dlq() -> ReplayAllResp fails { PactError } {
+        let replayed = pact.replay_all_dlq(.None, now_wall_ms())?
+        ReplayAllResp { replayed }
+    }
+
+    fn stats() -> Stats fails { PactError } {
+        pact.get_stats()?
+    }
+}
+
+/// Returns the auto-generated OpenAPI JSON document for `PactApi`.
+pub fn openapi_spec() -> str {
+    PactApi.Http.contract().openapi()
+}

@@ -94,6 +94,7 @@ test "transient failures retry with backoff and eventually deliver" {
 
         let rt = RuntimeState.new(7)
         let t1 = tick(mut rt, 0, 16, 5_000)?
+        assert t1.delivered == 0
         assert t1.retried == 1
         let j1 = get_job(enq.job.id)?
         assert j1.state == "pending"

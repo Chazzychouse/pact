@@ -5,8 +5,8 @@ An embeddable webhook and job delivery engine written in [Blood](https://github.
 ## Features
 
 - **Durable SQLite queue (`store.blood`)** — atomic idempotent enqueue (`UNIQUE(endpoint_id, idempotency_key)`), transactional job leasing (`claim_due_jobs`), crash recovery via lease expiration (`reclaim_expired_leases`), immutable delivery attempt audit logs, and dead-letter queue (DLQ) inspection & replay.
-- **Per-endpoint resilience (`policy.blood`, `engine.blood`)** — overflow-safe exponential backoff with deterministic jitter, integer-millitoken token-bucket rate limiting, and a `Closed` / `Open` / `HalfOpen` circuit breaker that defers jobs without burning retry attempts.
-- **Typed effect seams (`transport.blood`, `api.blood`)** — swap `Deliver.Http` for `Deliver.Chaos` or custom test layers; `@derive(http.Api)` generates the HTTP router (`PactApi.Http.App`), typed client (`PactApi.Http.Client`), and OpenAPI schema from a single service definition.
+- **Per-endpoint resilience (`resilience.blood`)** — overflow-safe exponential backoff with deterministic jitter, integer-millitoken token-bucket rate limiting, and a `Closed` / `Open` / `HalfOpen` circuit breaker that defers jobs without burning retry attempts.
+- **Typed effect seams (`contract.blood`)** — swap `Deliver.Http` for `Deliver.Chaos` or custom test layers; `@derive(http.Api)` generates the HTTP router (`PactApi.Http.App`), typed client (`PactApi.Http.Client`), and OpenAPI schema from a single service definition.
 - **Virtual-time simulator (`pact simulate`)** — runs outage, flaky, rate-limit, and worker-crash scenarios against in-memory SQLite at hundreds of times real-time with zero wall-clock sleeps.
 - **Formal verification (`pact_tests.blood`)** — SQLite integration tests, zero-socket `http.Call.Loopback` API tests, shrinking property tests (`verify.property`), and an exhaustive finite-state model check (`verify.spec` + `Spec.explore`) proving delivery lifecycle invariants across all reachable states.
 
@@ -52,11 +52,8 @@ blood build pact.main -o pact
 
 | File | Purpose |
 |---|---|
-| `types.blood` | Domain models (`Endpoint`, `Job`, `Attempt`, `Stats`, `PactError`) |
-| `policy.blood` | Backoff + jitter, HTTP status classification, `TokenBucket`, `CircuitBreaker` |
-| `store.blood` | Pure-Blood SQLite schema, idempotent enqueue, leasing, DLQ, stats |
-| `transport.blood` | `Deliver` service with `Deliver.Http`, `Deliver.AlwaysOk`, and `Deliver.Chaos` |
-| `engine.blood` | Delivery scheduler (`tick`) and virtual-time simulator (`run_simulation`) |
-| `api.blood` | `@derive(http.Api)` ingest & management API + OpenAPI generation |
-| `main.blood` | CLI entrypoint |
+| `pkg/pact/contract.blood` | Domain models, `Deliver` service (HTTP / AlwaysOk / Chaos), `@derive(http.Api)` ingest & management API + OpenAPI |
+| `pkg/pact/resilience.blood` | Backoff + jitter, HTTP status classification, `TokenBucket`, `CircuitBreaker`, delivery scheduler (`tick`), virtual-time simulator (`run_simulation`) |
+| `pkg/pact/store.blood` | Pure-Blood SQLite schema, idempotent enqueue, leasing, DLQ, stats |
+| `pkg/pact/main.blood` | CLI entrypoint |
 | `pact_tests.blood` | Integration, loopback HTTP, simulation, shrinking property, and model-check tests |

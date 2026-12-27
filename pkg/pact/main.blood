@@ -152,11 +152,11 @@ priv fn run_db_cli(cmd: str, args: Vec<str>) -> str needs { sql.Db, std.sys.Cloc
     if cmd == "tick" {
         let limit = flag_u64(args, "--limit", 64)?
         let now_ms = now_wall_ms()
-        let rep = provide { Deliver.Http } {
+        return provide { Deliver.Http } {
             let rt = RuntimeState.new(now_ms)
-            tick(mut rt, now_ms, limit, 30_000)?
+            let rep = tick(mut rt, now_ms, limit, 30_000)?
+            "tick: claimed=${rep.claimed} reclaimed=${rep.reclaimed} dispatched=${rep.dispatched} delivered=${rep.delivered} retried=${rep.retried} dlq=${rep.dead_lettered}"
         }
-        return "tick: claimed=${rep.claimed} dispatched=${rep.dispatched} delivered=${rep.delivered} retried=${rep.retried} dlq=${rep.dead_lettered} reclaimed=${rep.reclaimed}\n"
     }
 
     if cmd == "dlq" {
