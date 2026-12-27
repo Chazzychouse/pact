@@ -1,0 +1,83 @@
+namespace pact
+
+/// Typed HTTP ingest & management API.
+/// `@derive(http.Api)` generates router (`PactApi.Http.App`), typed client (`PactApi.Http.Client`),
+/// and OpenAPI schema (`PactApi.Http.contract().openapi()`) from this single source of truth.
+@derive(http.Api)
+pub service PactApi {
+    @http.post(path: "/endpoints", status: 201)
+    @http.body(req)
+    fn create_endpoint(req: CreateEndpointReq) -> Endpoint fails { PactError }
+
+    @http.get(path: "/endpoints")
+    fn list_endpoints() -> Vec<Endpoint> fails { PactError }
+
+    @http.post(path: "/events", status: 201)
+    @http.body(req)
+    fn enqueue_event(req: EnqueueReq) -> EnqueueResp fails { PactError }
+
+    @http.get(path: "/jobs/{id}")
+    fn get_job(id: i64) -> JobDetail fails { PactError }
+
+    @http.get(path: "/dlq")
+    fn list_dlq() -> Vec<Job> fails { PactError }
+
+    @http.post(path: "/dlq/{id}/replay")
+    fn replay_dlq(id: i64) -> Job fails { PactError }
+
+    @http.post(path: "/dlq/replay-all")
+    fn replay_all_dlq() -> ReplayAllResp fails { PactError }
+
+    @http.get(path: "/stats")
+    fn stats() -> Stats fails { PactError }
+}
+
+priv fn now_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        std.sys.Clock.now() / 1_000_000
+    } else {
+        (ts.ns / 1_000_000).to_u64()
+    }
+}
+
+/// Live service layer backing `PactApi` with SQLite (`sql.Db`) and `std.sys.Clock`.
+pub layer PactApi.Live: PactApi needs { sql.Db, std.sys.Clock } {
+    fn create_endpoint(req: CreateEndpointReq) -> Endpoint fails { PactError } {
+        pact.create_endpoint(req, now_wall_ms())?
+    }
+
+    fn list_endpoints() -> Vec<Endpoint> fails { PactError } {
+        pact.list_endpoints()?
+    }
+
+    fn enqueue_event(req: EnqueueReq) -> EnqueueResp fails { PactError } {
+        pact.enqueue_job(req, now_wall_ms())?
+    }
+
+    fn get_job(id: i64) -> JobDetail fails { PactError } {
+        pact.get_job_detail(id)?
+    }
+
+    fn list_dlq() -> Vec<Job> fails { PactError } {
+        pact.list_dlq(.None, 100)?
+    }
+
+    fn replay_dlq(id: i64) -> Job fails { PactError } {
+        pact.replay_dlq_job(id, now_wall_ms())?
+    }
+
+    fn replay_all_dlq() -> ReplayAllResp fails { PactError } {
+        let replayed = pact.replay_all_dlq(.None, now_wall_ms())?
+        ReplayAllResp { replayed }
+    }
+
+    fn stats() -> Stats fails { PactError } {
+        pact.get_stats()?
+    }
+}
+
+/// Returns the auto-generated OpenAPI JSON document for `PactApi`.
+pub fn openapi_spec() -> str {
+    PactApi.Http.contract().openapi()
+}

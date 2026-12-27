@@ -1,0 +1,513 @@
+namespace pact
+
+/// Initializes the SQLite schema for endpoints, jobs, and immutable attempt logs.
+pub fn init_schema() needs { sql.Db } fails { PactError } {
+    try {
+        sql.exec_script("""
+CREATE TABLE IF NOT EXISTS endpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,
+    rate_per_sec INTEGER NOT NULL,
+    burst INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    base_backoff_ms INTEGER NOT NULL,
+    max_backoff_ms INTEGER NOT NULL,
+    timeout_ms INTEGER NOT NULL,
+    cb_failure_threshold INTEGER NOT NULL,
+    cb_open_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint_id INTEGER NOT NULL REFERENCES endpoints(id),
+    idempotency_key TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    next_attempt_at_ms INTEGER NOT NULL,
+    lease_until_ms INTEGER NOT NULL,
+    last_status INTEGER NOT NULL,
+    last_error TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    delivered_at_ms INTEGER NOT NULL,
+    UNIQUE(endpoint_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(state, next_attempt_at_ms, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(state, lease_until_ms);
+CREATE INDEX IF NOT EXISTS idx_jobs_endpoint_state ON jobs(endpoint_id, state);
+CREATE TABLE IF NOT EXISTS attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    attempt_no INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    detail TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_job ON attempts(job_id, attempt_no);
+""")?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+priv fn validate_endpoint_req(req: CreateEndpointReq) fails { PactError } {
+    if req.name.trim().is_empty() {
+        fail .InvalidInput { detail: "endpoint name must not be empty" }
+    }
+    if req.url.trim().is_empty() {
+        fail .InvalidInput { detail: "endpoint url must not be empty" }
+    }
+    if req.max_attempts < 1 {
+        fail .InvalidInput { detail: "max_attempts must be >= 1" }
+    }
+    if req.burst < 1 {
+        fail .InvalidInput { detail: "burst must be >= 1" }
+    }
+    if req.rate_per_sec < 0 {
+        fail .InvalidInput { detail: "rate_per_sec must be >= 0" }
+    }
+    if req.base_backoff_ms < 0 || req.max_backoff_ms < 0 {
+        fail .InvalidInput { detail: "backoff values must be >= 0" }
+    }
+    if req.timeout_ms < 1 {
+        fail .InvalidInput { detail: "timeout_ms must be >= 1" }
+    }
+    if req.cb_failure_threshold < 1 {
+        fail .InvalidInput { detail: "cb_failure_threshold must be >= 1" }
+    }
+    if req.cb_open_ms < 1 {
+        fail .InvalidInput { detail: "cb_open_ms must be >= 1" }
+    }
+}
+
+/// Registers a new delivery endpoint and returns the persisted record.
+pub fn create_endpoint(req: CreateEndpointReq, now_ms: u64) -> Endpoint needs { sql.Db } fails { PactError } {
+    validate_endpoint_req(req)?
+    let ts: i64 = now_ms.to_i64()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO endpoints(name, url, rate_per_sec, burst, max_attempts, base_backoff_ms, max_backoff_ms, timeout_ms, cb_failure_threshold, cb_open_ms, created_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(req.name),
+                sql.text(req.url),
+                sql.int(req.rate_per_sec),
+                sql.int(req.burst),
+                sql.int(req.max_attempts),
+                sql.int(req.base_backoff_ms),
+                sql.int(req.max_backoff_ms),
+                sql.int(req.timeout_ms),
+                sql.int(req.cb_failure_threshold),
+                sql.int(req.cb_open_ms),
+                sql.int(ts),
+            ],
+        )?
+        sql.query_one<Endpoint>(
+            "SELECT id, name, url, rate_per_sec, burst, max_attempts, base_backoff_ms, max_backoff_ms, timeout_ms, cb_failure_threshold, cb_open_ms, created_at_ms FROM endpoints WHERE name = ?",
+            [sql.text(req.name)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+pub fn get_endpoint(id: i64) -> Endpoint needs { sql.Db } fails { PactError } {
+    let found = try {
+        sql.query_opt<Endpoint>(
+            "SELECT id, name, url, rate_per_sec, burst, max_attempts, base_backoff_ms, max_backoff_ms, timeout_ms, cb_failure_threshold, cb_open_ms, created_at_ms FROM endpoints WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let .Some(ep) = found else {
+        fail .NotFound { detail: "endpoint $id not found" }
+    }
+    ep
+}
+
+pub fn list_endpoints() -> Vec<Endpoint> needs { sql.Db } fails { PactError } {
+    try {
+        sql.query_as<Endpoint>(
+            "SELECT id, name, url, rate_per_sec, burst, max_attempts, base_backoff_ms, max_backoff_ms, timeout_ms, cb_failure_threshold, cb_open_ms, created_at_ms FROM endpoints ORDER BY id ASC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Atomically enqueues a webhook job with `(endpoint_id, idempotency_key)` deduplication.
+/// Returns `created: true` on first insert and `created: false` with the original job on duplicates.
+pub fn enqueue_job(req: EnqueueReq, now_ms: u64) -> EnqueueResp needs { sql.Db } fails { PactError } {
+    if req.idempotency_key.trim().is_empty() {
+        fail .InvalidInput { detail: "idempotency_key must not be empty" }
+    }
+    if req.event_type.trim().is_empty() {
+        fail .InvalidInput { detail: "event_type must not be empty" }
+    }
+    let ep = get_endpoint(req.endpoint_id)?
+    let ts: i64 = now_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let inserted = sql.exec(
+                    "INSERT OR IGNORE INTO jobs(endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms) VALUES(?, ?, ?, ?, ?, 0, ?, ?, 0, 0, '', ?, ?, 0)",
+                    [
+                        sql.int(req.endpoint_id),
+                        sql.text(req.idempotency_key),
+                        sql.text(req.event_type),
+                        sql.text(req.payload),
+                        sql.text(pending),
+                        sql.int(ep.max_attempts),
+                        sql.int(ts),
+                        sql.int(ts),
+                        sql.int(ts),
+                    ],
+                )?
+                let job = sql.query_one<Job>(
+                    "SELECT id, endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms FROM jobs WHERE endpoint_id = ? AND idempotency_key = ?",
+                    [sql.int(req.endpoint_id), sql.text(req.idempotency_key)],
+                )?
+                EnqueueResp { job, created: inserted > 0 }
+            }
+        }?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+pub fn get_job(id: i64) -> Job needs { sql.Db } fails { PactError } {
+    let found = try {
+        sql.query_opt<Job>(
+            "SELECT id, endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms FROM jobs WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let .Some(job) = found else {
+        fail .NotFound { detail: "job $id not found" }
+    }
+    job
+}
+
+pub fn list_attempts(job_id: i64) -> Vec<Attempt> needs { sql.Db } fails { PactError } {
+    try {
+        sql.query_as<Attempt>(
+            "SELECT id, job_id, attempt_no, outcome, http_status, detail, started_at_ms, duration_ms FROM attempts WHERE job_id = ? ORDER BY attempt_no ASC, id ASC",
+            [sql.int(job_id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+pub fn get_job_detail(id: i64) -> JobDetail needs { sql.Db } fails { PactError } {
+    let job = get_job(id)?
+    let attempts = list_attempts(id)?
+    JobDetail { job, attempts }
+}
+
+/// Reclaims `in_flight` jobs whose worker lease expired by `now_ms`, returning them to `pending`.
+pub fn reclaim_expired_leases(now_ms: u64) -> u64 needs { sql.Db } fails { PactError } {
+    let ts: i64 = now_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    let in_flight = JobState.InFlight.as_str()
+    let changed = try {
+        sql.exec(
+            "UPDATE jobs SET state = ?, next_attempt_at_ms = ?, lease_until_ms = 0, updated_at_ms = ? WHERE state = ? AND lease_until_ms <= ?",
+            [sql.text(pending), sql.int(ts), sql.int(ts), sql.text(in_flight), sql.int(ts)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if changed > 0 { changed.to_u64() } else { 0 }
+}
+
+/// Atomically claims up to `limit` due pending jobs and marks them `in_flight` with a lease.
+pub fn claim_due_jobs(now_ms: u64, lease_ms: u64, limit: u64) -> Vec<Job> needs { sql.Db } fails { PactError } {
+    if limit == 0 {
+        return []
+    }
+    let ts: i64 = now_ms.to_i64()
+    let lease_until: i64 = (now_ms + lease_ms).to_i64()
+    let pending = JobState.Pending.as_str()
+    let in_flight = JobState.InFlight.as_str()
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let due = sql.query_as<Job>(
+                    "SELECT id, endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms FROM jobs WHERE state = ? AND next_attempt_at_ms <= ? ORDER BY next_attempt_at_ms ASC, id ASC LIMIT ?",
+                    [sql.text(pending), sql.int(ts), sql.int(limit.to_i64())],
+                )?
+                let claimed: Vec<Job> = []
+                for job in move due {
+                    let updated = sql.exec(
+                        "UPDATE jobs SET state = ?, lease_until_ms = ?, updated_at_ms = ? WHERE id = ? AND state = ?",
+                        [sql.text(in_flight), sql.int(lease_until), sql.int(ts), sql.int(job.id), sql.text(pending)],
+                    )?
+                    if updated > 0 {
+                        claimed.push(Job {
+                            state: in_flight.clone()
+                            lease_until_ms: lease_until
+                            updated_at_ms: ts
+                            ..job
+                        })
+                    }
+                }
+                claimed
+            }
+        }?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Records a successful delivery attempt and marks the job `delivered`.
+pub fn record_delivery_success(
+    job_id: i64,
+    attempt_no: i64,
+    http_status: i64,
+    started_at_ms: u64,
+    duration_ms: u64,
+) needs { sql.Db } fails { PactError } {
+    let ts: i64 = started_at_ms.to_i64()
+    let dur: i64 = duration_ms.to_i64()
+    let finished: i64 = (started_at_ms + duration_ms).to_i64()
+    let delivered = JobState.Delivered.as_str()
+    let outcome = AttemptOutcome.Delivered.as_str()
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec(
+                    "INSERT INTO attempts(job_id, attempt_no, outcome, http_status, detail, started_at_ms, duration_ms) VALUES(?, ?, ?, ?, '', ?, ?)",
+                    [sql.int(job_id), sql.int(attempt_no), sql.text(outcome), sql.int(http_status), sql.int(ts), sql.int(dur)],
+                )?
+                let _ = sql.exec(
+                    "UPDATE jobs SET state = ?, attempts = ?, lease_until_ms = 0, last_status = ?, last_error = '', updated_at_ms = ?, delivered_at_ms = ? WHERE id = ?",
+                    [sql.text(delivered), sql.int(attempt_no), sql.int(http_status), sql.int(finished), sql.int(finished), sql.int(job_id)],
+                )?
+            }
+        }?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Records a retryable delivery failure and schedules the next attempt in `pending`.
+pub fn record_delivery_retry(
+    job_id: i64,
+    attempt_no: i64,
+    outcome: AttemptOutcome,
+    http_status: i64,
+    detail: str,
+    next_attempt_at_ms: u64,
+    started_at_ms: u64,
+    duration_ms: u64,
+) needs { sql.Db } fails { PactError } {
+    let ts: i64 = started_at_ms.to_i64()
+    let dur: i64 = duration_ms.to_i64()
+    let finished: i64 = (started_at_ms + duration_ms).to_i64()
+    let next_ts: i64 = next_attempt_at_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    let outcome_s = outcome.as_str()
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec(
+                    "INSERT INTO attempts(job_id, attempt_no, outcome, http_status, detail, started_at_ms, duration_ms) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    [sql.int(job_id), sql.int(attempt_no), sql.text(outcome_s), sql.int(http_status), sql.text(detail), sql.int(ts), sql.int(dur)],
+                )?
+                let _ = sql.exec(
+                    "UPDATE jobs SET state = ?, attempts = ?, next_attempt_at_ms = ?, lease_until_ms = 0, last_status = ?, last_error = ?, updated_at_ms = ? WHERE id = ?",
+                    [sql.text(pending), sql.int(attempt_no), sql.int(next_ts), sql.int(http_status), sql.text(detail), sql.int(finished), sql.int(job_id)],
+                )?
+            }
+        }?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Records a terminal failure and moves the job into the dead-letter queue (`dead_letter`).
+pub fn record_delivery_dead_letter(
+    job_id: i64,
+    attempt_no: i64,
+    outcome: AttemptOutcome,
+    http_status: i64,
+    detail: str,
+    started_at_ms: u64,
+    duration_ms: u64,
+) needs { sql.Db } fails { PactError } {
+    let ts: i64 = started_at_ms.to_i64()
+    let dur: i64 = duration_ms.to_i64()
+    let finished: i64 = (started_at_ms + duration_ms).to_i64()
+    let dlq = JobState.DeadLetter.as_str()
+    let outcome_s = outcome.as_str()
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec(
+                    "INSERT INTO attempts(job_id, attempt_no, outcome, http_status, detail, started_at_ms, duration_ms) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    [sql.int(job_id), sql.int(attempt_no), sql.text(outcome_s), sql.int(http_status), sql.text(detail), sql.int(ts), sql.int(dur)],
+                )?
+                let _ = sql.exec(
+                    "UPDATE jobs SET state = ?, attempts = ?, lease_until_ms = 0, last_status = ?, last_error = ?, updated_at_ms = ? WHERE id = ?",
+                    [sql.text(dlq), sql.int(attempt_no), sql.int(http_status), sql.text(detail), sql.int(finished), sql.int(job_id)],
+                )?
+            }
+        }?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Defers a claimed job back to `pending` without burning an attempt (e.g., rate limit or open circuit).
+pub fn defer_job(
+    job_id: i64,
+    next_attempt_at_ms: u64,
+    detail: str,
+    now_ms: u64,
+) needs { sql.Db } fails { PactError } {
+    let ts: i64 = now_ms.to_i64()
+    let next_ts: i64 = next_attempt_at_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    try {
+        let _ = sql.exec(
+            "UPDATE jobs SET state = ?, next_attempt_at_ms = ?, lease_until_ms = 0, last_error = ?, updated_at_ms = ? WHERE id = ?",
+            [sql.text(pending), sql.int(next_ts), sql.text(detail), sql.int(ts), sql.int(job_id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+pub fn list_dlq(endpoint_id: Option<i64>, limit: u64) -> Vec<Job> needs { sql.Db } fails { PactError } {
+    let dlq = JobState.DeadLetter.as_str()
+    let lim = if limit == 0 { 100 } else { limit.to_i64() }
+    try {
+        match endpoint_id {
+            .Some(ep_id) => sql.query_as<Job>(
+                "SELECT id, endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms FROM jobs WHERE state = ? AND endpoint_id = ? ORDER BY updated_at_ms DESC, id DESC LIMIT ?",
+                [sql.text(dlq), sql.int(ep_id), sql.int(lim)],
+            )?
+            .None => sql.query_as<Job>(
+                "SELECT id, endpoint_id, idempotency_key, event_type, payload, state, attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_status, last_error, created_at_ms, updated_at_ms, delivered_at_ms FROM jobs WHERE state = ? ORDER BY updated_at_ms DESC, id DESC LIMIT ?",
+                [sql.text(dlq), sql.int(lim)],
+            )?
+        }
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+/// Requeues a single dead-lettered job back to `pending` with attempts reset to 0.
+pub fn replay_dlq_job(job_id: i64, now_ms: u64) -> Job needs { sql.Db } fails { PactError } {
+    let job = get_job(job_id)?
+    if job.state != JobState.DeadLetter.as_str() {
+        fail .InvalidState { detail: "job $job_id is ${job.state}, not dead_letter" }
+    }
+    let ts: i64 = now_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    let dlq = JobState.DeadLetter.as_str()
+    try {
+        let _ = sql.exec(
+            "UPDATE jobs SET state = ?, attempts = 0, next_attempt_at_ms = ?, lease_until_ms = 0, last_error = '', updated_at_ms = ? WHERE id = ? AND state = ?",
+            [sql.text(pending), sql.int(ts), sql.int(ts), sql.int(job_id), sql.text(dlq)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    get_job(job_id)?
+}
+
+/// Requeues all dead-lettered jobs (optionally scoped to one endpoint) back to `pending`.
+pub fn replay_all_dlq(endpoint_id: Option<i64>, now_ms: u64) -> u64 needs { sql.Db } fails { PactError } {
+    let ts: i64 = now_ms.to_i64()
+    let pending = JobState.Pending.as_str()
+    let dlq = JobState.DeadLetter.as_str()
+    let changed = try {
+        match endpoint_id {
+            .Some(ep_id) => sql.exec(
+                "UPDATE jobs SET state = ?, attempts = 0, next_attempt_at_ms = ?, lease_until_ms = 0, last_error = '', updated_at_ms = ? WHERE state = ? AND endpoint_id = ?",
+                [sql.text(pending), sql.int(ts), sql.int(ts), sql.text(dlq), sql.int(ep_id)],
+            )?
+            .None => sql.exec(
+                "UPDATE jobs SET state = ?, attempts = 0, next_attempt_at_ms = ?, lease_until_ms = 0, last_error = '', updated_at_ms = ? WHERE state = ?",
+                [sql.text(pending), sql.int(ts), sql.int(ts), sql.text(dlq)],
+            )?
+        }
+    } catch {
+        e => fail storage_err(e)
+    }
+    if changed > 0 { changed.to_u64() } else { 0 }
+}
+
+/// Returns the earliest scheduled wake timestamp (`next_attempt_at_ms` or `lease_until_ms`) across active jobs.
+pub fn next_wake_ms() -> Option<u64> needs { sql.Db } fails { PactError } {
+    let pending = JobState.Pending.as_str()
+    let in_flight = JobState.InFlight.as_str()
+    let min_pending = try {
+        sql.scalar_opt<Option<i64>>(
+            "SELECT MIN(next_attempt_at_ms) FROM jobs WHERE state = ?",
+            [sql.text(pending)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let min_lease = try {
+        sql.scalar_opt<Option<i64>>(
+            "SELECT MIN(lease_until_ms) FROM jobs WHERE state = ?",
+            [sql.text(in_flight)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let p_opt: Option<u64> = match min_pending {
+        .Some(.Some(v)) => .Some(if v < 0 { 0 } else { v.to_u64() })
+        _ => .None
+    }
+    let l_opt: Option<u64> = match min_lease {
+        .Some(.Some(v)) => .Some(if v < 0 { 0 } else { v.to_u64() })
+        _ => .None
+    }
+    match (p_opt, l_opt) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+/// Computes aggregate counts across endpoints, job states, and attempts.
+pub fn get_stats() -> Stats needs { sql.Db } fails { PactError } {
+    let pending = JobState.Pending.as_str()
+    let in_flight = JobState.InFlight.as_str()
+    let delivered = JobState.Delivered.as_str()
+    let dlq = JobState.DeadLetter.as_str()
+    try {
+        let endpoints = sql.scalar<i64>("SELECT COUNT(*) FROM endpoints", [])?
+        let n_pending = sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE state = ?", [sql.text(pending)])?
+        let n_in_flight = sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE state = ?", [sql.text(in_flight)])?
+        let n_delivered = sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE state = ?", [sql.text(delivered)])?
+        let n_dlq = sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE state = ?", [sql.text(dlq)])?
+        let n_attempts = sql.scalar<i64>("SELECT COUNT(*) FROM attempts", [])?
+        Stats {
+            endpoints
+            pending: n_pending
+            in_flight: n_in_flight
+            delivered: n_delivered
+            dead_letter: n_dlq
+            total_attempts: n_attempts
+        }
+    } catch {
+        e => fail storage_err(e)
+    }
+}

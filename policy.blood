@@ -1,0 +1,202 @@
+namespace pact
+
+/// Deterministic SplitMix64 mixing step for reproducible jitter and fault simulation.
+@overflow(wrap)
+pub fn mix64(x: u64) -> u64 {
+    let z0 = x + 0x9E37_79B9_7F4A_7C15
+    let z1 = (z0 ^ (z0 >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94D0_49BB_1331_11EB
+    z2 ^ (z2 >> 31)
+}
+
+@overflow(wrap)
+pub fn mix2(a: u64, b: u64) -> u64 {
+    mix64(a ^ (b * 0x517C_C1B7_2722_0A95 + 0x9E37_79B9_7F4A_7C15))
+}
+
+pub fn mix4(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    mix2(mix2(a, b), mix2(c, d))
+}
+
+/// Classifies an HTTP status code into delivery outcome.
+/// 2xx succeeds; 408/425/429/5xx are retryable; other 4xx/non-2xx are permanent client errors.
+pub fn classify_http_status(status: u16) -> AttemptOutcome {
+    if status >= 200 && status <= 299 {
+        .Delivered
+    } else if status == 408 || status == 425 || status == 429 || status >= 500 {
+        .HttpRetryable
+    } else {
+        .HttpPermanent
+    }
+}
+
+/// Computes overflow-safe exponential backoff with deterministic equal jitter.
+/// Always returns a delay in `[0, max_ms]` (or `0` when `base_ms == 0` or `max_ms == 0`).
+pub fn compute_backoff_ms(base_ms: u64, max_ms: u64, attempt: u64, seed: u64) -> u64 {
+    if base_ms == 0 || max_ms == 0 {
+        return 0
+    }
+    let shift: u64 = if attempt > 30 { 30 } else { attempt }
+    let eff_base = if base_ms > max_ms { max_ms } else { base_ms }
+    let cap = loop (i: u64 = 0, cur: u64 = eff_base) {
+        if i >= shift || cur >= max_ms { break cur }
+        let next = if cur > max_ms / 2 { max_ms } else { cur * 2 }
+        continue(i + 1, next)
+    }
+    let half = cap / 2
+    let span = cap - half
+    if span == 0 {
+        return cap
+    }
+    let jitter = mix2(seed, attempt) % (span + 1)
+    let delay = half + jitter
+    if delay > max_ms { max_ms } else { delay }
+}
+
+/// Integer-millitoken monotonic token bucket rate limiter (zero floating-point drift).
+@derive(Copy, Eq, Show)
+pub struct TokenBucket {
+    pub rate_per_sec: u64
+    pub burst: u64
+    pub tokens_milli: u64
+    pub last_refill_ms: u64
+}
+
+pub fn TokenBucket.new(rate_per_sec: u64, burst: u64, now_ms: u64) -> TokenBucket {
+    let eff_burst = if burst == 0 { 1 } else { burst }
+    let max_milli = eff_burst * 1000
+    TokenBucket {
+        rate_per_sec
+        burst: eff_burst
+        tokens_milli: max_milli
+        last_refill_ms: now_ms
+    }
+}
+
+pub fn TokenBucket.refill(mut b: TokenBucket, now_ms: u64) {
+    if now_ms <= b.last_refill_ms || b.rate_per_sec == 0 {
+        if now_ms > b.last_refill_ms {
+            b.last_refill_ms = now_ms
+        }
+        return
+    }
+    let elapsed_ms = now_ms - b.last_refill_ms
+    let cap_milli = b.burst * 1000
+    let headroom = if cap_milli > b.tokens_milli { cap_milli - b.tokens_milli } else { 0 }
+    // rate_per_sec tokens/sec == rate_per_sec millitokens/ms.
+    let added = if elapsed_ms > headroom / b.rate_per_sec {
+        headroom
+    } else {
+        elapsed_ms * b.rate_per_sec
+    }
+    b.tokens_milli += added
+    if b.tokens_milli > cap_milli {
+        b.tokens_milli = cap_milli
+    }
+    b.last_refill_ms = now_ms
+}
+
+/// Attempts to take 1 token at `now_ms`.
+/// Returns `.None` when allowed, or `.Some(wait_ms)` indicating when the next token will be ready.
+pub fn TokenBucket.try_take(mut b: TokenBucket, now_ms: u64) -> Option<u64> {
+    if b.rate_per_sec == 0 {
+        return .None
+    }
+    b.refill(now_ms)
+    if b.tokens_milli >= 1000 {
+        b.tokens_milli -= 1000
+        return .None
+    }
+    let needed = 1000 - b.tokens_milli
+    let wait_ms = (needed + b.rate_per_sec - 1) / b.rate_per_sec
+    let min_wait = if wait_ms == 0 { 1 } else { wait_ms }
+    .Some(min_wait)
+}
+
+/// Per-endpoint circuit breaker (Closed -> Open -> HalfOpen -> Closed/Open).
+@derive(Copy, Eq, Show)
+pub struct CircuitBreaker {
+    pub status: CircuitStatus
+    pub consecutive_failures: u64
+    pub opened_at_ms: u64
+    pub half_open_in_flight: bool
+    pub failure_threshold: u64
+    pub open_duration_ms: u64
+}
+
+pub fn CircuitBreaker.new(failure_threshold: u64, open_duration_ms: u64) -> CircuitBreaker {
+    let threshold = if failure_threshold == 0 { 1 } else { failure_threshold }
+    let open_ms = if open_duration_ms == 0 { 1000 } else { open_duration_ms }
+    CircuitBreaker {
+        status: .Closed
+        consecutive_failures: 0
+        opened_at_ms: 0
+        half_open_in_flight: false
+        failure_threshold: threshold
+        open_duration_ms: open_ms
+    }
+}
+
+/// Checks if a delivery attempt is permitted at `now_ms`.
+/// Returns `.None` if allowed (transitioning Open -> HalfOpen when cooldown elapsed),
+/// or `.Some(wait_ms)` when the circuit blocks dispatch.
+pub fn CircuitBreaker.can_attempt(mut cb: CircuitBreaker, now_ms: u64) -> Option<u64> {
+    match cb.status {
+        .Closed => .None
+        .Open => {
+            let elapsed = if now_ms >= cb.opened_at_ms { now_ms - cb.opened_at_ms } else { 0 }
+            if elapsed >= cb.open_duration_ms {
+                cb.status = .HalfOpen
+                cb.half_open_in_flight = true
+                .None
+            } else {
+                let remaining = cb.open_duration_ms - elapsed
+                .Some(if remaining == 0 { 1 } else { remaining })
+            }
+        }
+        .HalfOpen => {
+            if cb.half_open_in_flight {
+                .Some(if cb.open_duration_ms / 4 == 0 { 50 } else { cb.open_duration_ms / 4 })
+            } else {
+                cb.half_open_in_flight = true
+                .None
+            }
+        }
+    }
+}
+
+/// Records a successful delivery, closing the circuit and resetting failure streak.
+pub fn CircuitBreaker.on_success(mut cb: CircuitBreaker) {
+    cb.status = .Closed
+    cb.consecutive_failures = 0
+    cb.half_open_in_flight = false
+}
+
+/// Records a retryable delivery failure. Returns `true` when this failure trips the circuit open.
+pub fn CircuitBreaker.on_failure(mut cb: CircuitBreaker, now_ms: u64) -> bool {
+    match cb.status {
+        .HalfOpen => {
+            cb.status = .Open
+            cb.opened_at_ms = now_ms
+            cb.half_open_in_flight = false
+            cb.consecutive_failures = cb.failure_threshold
+            true
+        }
+        .Open => {
+            cb.opened_at_ms = now_ms
+            cb.half_open_in_flight = false
+            false
+        }
+        .Closed => {
+            cb.consecutive_failures += 1
+            if cb.consecutive_failures >= cb.failure_threshold {
+                cb.status = .Open
+                cb.opened_at_ms = now_ms
+                cb.half_open_in_flight = false
+                true
+            } else {
+                false
+            }
+        }
+    }
+}

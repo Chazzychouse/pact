@@ -1,0 +1,117 @@
+namespace pact
+
+pub struct DispatchRequest {
+    pub job_id: i64
+    pub attempt_no: i64
+    pub url: str
+    pub event_type: str
+    pub idempotency_key: str
+    pub payload: str
+    pub timeout_ms: u64
+    pub now_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum DispatchResult {
+    Http { status: u16, latency_ms: u64, detail: str }
+    Timeout { latency_ms: u64 }
+    Transport { detail: str, latency_ms: u64 }
+}
+
+/// Outbound delivery effect seam. Swap `Deliver.Http` for `Deliver.Chaos` or custom test layers.
+pub service Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult
+}
+
+/// Real HTTP POST delivery layer backed by Blood's `http.Client`.
+pub layer Deliver.Http: Deliver needs { http.Client, std.sys.Clock } {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        let start_ns = std.sys.Clock.now()
+        let built = try {
+            let r0 = http.ClientRequest.post(req.url)
+                .with_json_body(req.payload)
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: req.timeout_ms
+                    headers_ms: req.timeout_ms
+                    total_ms: req.timeout_ms
+                    idle_ms: req.timeout_ms
+                })
+            let r1 = r0.with_header("X-Pact-Event", req.event_type)?
+            r1.with_header("X-Pact-Idempotency-Key", req.idempotency_key)?
+        } catch {
+            e => return .Transport { detail: "invalid request header: $e", latency_ms: 0 }
+        }
+        try {
+            let resp = http.Client.execute(built)?
+            let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+            .Http { status: resp.status, latency_ms: elapsed_ms, detail: "" }
+        } catch {
+            http.ClientError.Request { kind, .. } => {
+                let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+                match kind {
+                    .Timeout { .. } => .Timeout { latency_ms: elapsed_ms }
+                    other => .Transport { detail: "$other", latency_ms: elapsed_ms }
+                }
+            }
+            http.ClientError.Response { status, kind, .. } => {
+                let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+                .Http { status, latency_ms: elapsed_ms, detail: "$kind" }
+            }
+        }
+    }
+}
+
+/// Stateless delivery layer that always succeeds with 200 OK.
+pub layer Deliver.AlwaysOk: Deliver {
+    fn send(_req: DispatchRequest) -> DispatchResult {
+        .Http { status: 200, latency_ms: 5, detail: "" }
+    }
+}
+
+/// Fault-injection parameters for high-speed virtual-time simulation.
+@derive(Eq, Show)
+pub struct ChaosConfig {
+    pub seed: u64 = 1
+    pub base_latency_ms: u64 = 15
+    pub jitter_latency_ms: u64 = 25
+    /// Probability in `[0, 100]` of returning HTTP 503 Service Unavailable.
+    pub fail_503_pct: u64 = 0
+    /// Probability in `[0, 100]` of returning HTTP 429 Too Many Requests.
+    pub fail_429_pct: u64 = 0
+    /// Probability in `[0, 100]` of returning permanent HTTP 400 Bad Request.
+    pub fail_400_pct: u64 = 0
+    /// Probability in `[0, 100]` of timing out.
+    pub timeout_pct: u64 = 0
+    /// Optional downstream outage window `[outage_start_ms, outage_end_ms)`.
+    pub outage_start_ms: u64 = 0
+    pub outage_end_ms: u64 = 0
+}
+
+/// Pure deterministic fault-injection delivery layer (zero sockets, zero sleeps).
+pub layer Deliver.Chaos(cfg: ChaosConfig): Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        let h0 = mix4(cfg.seed, req.job_id.to_u64(), req.attempt_no.to_u64(), req.now_ms)
+        let latency = cfg.base_latency_ms + if cfg.jitter_latency_ms > 0 { h0 % (cfg.jitter_latency_ms + 1) } else { 0 }
+
+        if cfg.outage_end_ms > cfg.outage_start_ms && req.now_ms >= cfg.outage_start_ms && req.now_ms < cfg.outage_end_ms {
+            return .Http { status: 503, latency_ms: latency, detail: "simulated downstream outage" }
+        }
+
+        let roll = mix64(h0 ^ 0xD1B5_4A32_D192_ED03) % 100
+        let c1 = cfg.timeout_pct
+        let c2 = c1 + cfg.fail_503_pct
+        let c3 = c2 + cfg.fail_429_pct
+        let c4 = c3 + cfg.fail_400_pct
+        if roll < c1 {
+            .Timeout { latency_ms: req.timeout_ms }
+        } else if roll < c2 {
+            .Http { status: 503, latency_ms: latency, detail: "simulated 503" }
+        } else if roll < c3 {
+            .Http { status: 429, latency_ms: latency, detail: "simulated 429" }
+        } else if roll < c4 {
+            .Http { status: 400, latency_ms: latency, detail: "simulated permanent 400" }
+        } else {
+            .Http { status: 200, latency_ms: latency, detail: "" }
+        }
+    }
+}

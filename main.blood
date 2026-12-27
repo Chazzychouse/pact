@@ -1,0 +1,263 @@
+namespace pact
+
+const DEFAULT_DB_PATH: str = "pact.db"
+
+priv fn help_text() -> str {
+    """
+    pact - Embeddable Webhook & Job Delivery Engine (Blood + SQLite)
+
+    Usage:
+      pact help
+      pact init [--db PATH]
+      pact endpoint add <name> <url> [--db PATH] [--rate N] [--burst N] [--max-attempts N]
+      pact endpoint list [--db PATH]
+      pact enqueue <endpoint_id> <idempotency_key> <event_type> <payload_json> [--db PATH]
+      pact job <job_id> [--db PATH]
+      pact tick [--db PATH] [--limit N]
+      pact dlq list [--db PATH]
+      pact dlq replay <job_id|all> [--db PATH]
+      pact stats [--db PATH]
+      pact openapi
+      pact simulate [outage|flaky|rate-limit|crash-recovery] [--jobs N] [--seed S] [--json]
+    """
+}
+
+priv fn flag_str(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn flag_u64(args: Vec<str>, flag: str, fallback: u64) -> u64 fails { PactError } {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                _ => fail .InvalidInput { detail: "invalid integer for $flag: $raw" }
+            }
+            return parsed
+        }
+        i += 1
+    }
+    fallback
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn parse_i64_arg(raw: str, label: str) -> i64 fails { PactError } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        _ => fail .InvalidInput { detail: "invalid integer for $label: $raw" }
+    }
+}
+
+priv fn format_sim_report(r: SimReport) -> str {
+    let speedup: u64 = if r.wall_elapsed_us > 0 {
+        (r.virtual_elapsed_ms * 1_000) / r.wall_elapsed_us
+    } else {
+        0
+    }
+    let out = "=== pact virtual-time simulation ===\n"
+    out.push("scenario:          ${r.scenario} (seed=${r.seed})\n")
+    out.push("jobs enqueued:     ${r.jobs_enqueued} (deduped duplicates: ${r.duplicates_deduped})\n")
+    out.push("delivered:         ${r.delivered}\n")
+    out.push("dead_letter:       ${r.dead_letter}\n")
+    out.push("pending:           ${r.pending}\n")
+    out.push("total attempts:    ${r.total_attempts} (dispatched=${r.dispatched}, retried=${r.retried})\n")
+    out.push("circuit breaker:   trips=${r.cb_trips}, deferrals=${r.cb_deferrals}, final=${r.final_circuit}\n")
+    out.push("rate limiter:      deferrals=${r.rate_deferrals}\n")
+    out.push("lease recovery:    reclaimed=${r.reclaimed_leases}\n")
+    out.push("virtual time:      ${r.virtual_elapsed_ms} ms (${r.ticks} ticks)\n")
+    out.push("wall time:         ${r.wall_elapsed_us} us (~${speedup}x real-time)\n")
+    out
+}
+
+priv fn run_db_cli(cmd: str, args: Vec<str>) -> str needs { sql.Db, std.sys.Clock, http.Client } fails { PactError } {
+    init_schema()?
+
+    if cmd == "init" {
+        return "initialized pact database\n"
+    }
+
+    if cmd == "endpoint" {
+        if args.len() < 2 {
+            fail .InvalidInput { detail: "usage: pact endpoint add <name> <url> | pact endpoint list" }
+        }
+        if args[1] == "add" {
+            if args.len() < 4 {
+                fail .InvalidInput { detail: "usage: pact endpoint add <name> <url>" }
+            }
+            let rate = flag_u64(args, "--rate", 10)?.to_i64()
+            let burst = flag_u64(args, "--burst", 20)?.to_i64()
+            let max_attempts = flag_u64(args, "--max-attempts", 5)?.to_i64()
+            let ep = create_endpoint(CreateEndpointReq {
+                name: args[2].clone()
+                url: args[3].clone()
+                rate_per_sec: rate
+                burst
+                max_attempts
+            }, now_wall_ms())?
+            let j = std.json.encode(ep)
+            return "$j\n"
+        }
+        if args[1] == "list" {
+            let eps = list_endpoints()?
+            let j = std.json.encode(eps)
+            let pretty = std.json.format_pretty(j) ?? j
+            return "$pretty\n"
+        }
+        fail .InvalidInput { detail: "unknown endpoint subcommand: ${args[1]}" }
+    }
+
+    if cmd == "enqueue" {
+        if args.len() < 5 {
+            fail .InvalidInput { detail: "usage: pact enqueue <endpoint_id> <idempotency_key> <event_type> <payload_json>" }
+        }
+        let ep_id = parse_i64_arg(args[1], "endpoint_id")?
+        let resp = enqueue_job(EnqueueReq {
+            endpoint_id: ep_id
+            idempotency_key: args[2].clone()
+            event_type: args[3].clone()
+            payload: args[4].clone()
+        }, now_wall_ms())?
+        let j = std.json.encode(resp)
+        return "$j\n"
+    }
+
+    if cmd == "job" {
+        if args.len() < 2 {
+            fail .InvalidInput { detail: "usage: pact job <job_id>" }
+        }
+        let job_id = parse_i64_arg(args[1], "job_id")?
+        let detail = get_job_detail(job_id)?
+        let j = std.json.encode(detail)
+        let pretty = std.json.format_pretty(j) ?? j
+        return "$pretty\n"
+    }
+
+    if cmd == "tick" {
+        let limit = flag_u64(args, "--limit", 64)?
+        let now_ms = now_wall_ms()
+        let rep = provide { Deliver.Http } {
+            let rt = RuntimeState.new(now_ms)
+            tick(mut rt, now_ms, limit, 30_000)?
+        }
+        return "tick: claimed=${rep.claimed} dispatched=${rep.dispatched} delivered=${rep.delivered} retried=${rep.retried} dlq=${rep.dead_lettered} reclaimed=${rep.reclaimed}\n"
+    }
+
+    if cmd == "dlq" {
+        if args.len() < 2 {
+            fail .InvalidInput { detail: "usage: pact dlq list | pact dlq replay <job_id|all>" }
+        }
+        if args[1] == "list" {
+            let jobs = list_dlq(.None, 100)?
+            let j = std.json.encode(jobs)
+            let pretty = std.json.format_pretty(j) ?? j
+            return "$pretty\n"
+        }
+        if args[1] == "replay" {
+            if args.len() < 3 {
+                fail .InvalidInput { detail: "usage: pact dlq replay <job_id|all>" }
+            }
+            let now_ms = now_wall_ms()
+            if args[2] == "all" {
+                let count = replay_all_dlq(.None, now_ms)?
+                return "replayed $count dead-letter job(s)\n"
+            }
+            let job_id = parse_i64_arg(args[2], "job_id")?
+            let job = replay_dlq_job(job_id, now_ms)?
+            let j = std.json.encode(job)
+            return "$j\n"
+        }
+        fail .InvalidInput { detail: "unknown dlq subcommand: ${args[1]}" }
+    }
+
+    if cmd == "stats" {
+        let st = get_stats()?
+        let j = std.json.encode(st)
+        let pretty = std.json.format_pretty(j) ?? j
+        return "$pretty\n"
+    }
+
+    fail .InvalidInput { detail: "unknown command '$cmd' (run 'pact help')" }
+}
+
+priv fn run_cli(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { PactError } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        return help_text()
+    }
+    let cmd = args[0]
+
+    if cmd == "openapi" {
+        let pretty = std.json.format_pretty(openapi_spec()) ?? openapi_spec()
+        return "$pretty\n"
+    }
+
+    if cmd == "simulate" {
+        let scenario = if args.len() > 1 && !args[1].starts_with("--") {
+            args[1].clone()
+        } else {
+            "outage"
+        }
+        let job_count = flag_u64(args, "--jobs", 60)?
+        let seed = flag_u64(args, "--seed", 42)?
+        let report = run_simulation(SimConfig {
+            scenario
+            job_count
+            seed
+        })?
+        if has_flag(args, "--json") {
+            let encoded = std.json.encode(report)
+            let pretty = std.json.format_pretty(encoded) ?? encoded
+            return "$pretty\n"
+        }
+        return format_sim_report(report)
+    }
+
+    let db_path = flag_str(args, "--db", DEFAULT_DB_PATH)
+    let res: Result<str, PactError> = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            try { run_db_cli(cmd, args)? }
+        }
+    } catch {
+        e => fail storage_err(e)
+    }
+    res?
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        try {
+            let out = run_cli(args)?
+            try {
+                std.sys.Stdio.write_out(out)?
+                0
+            } catch {
+                io => {
+                    std.sys.Stdio.eprintln("pact: io error: $io")
+                    1
+                }
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("pact: $e")
+                1
+            }
+        }
+    }
+}

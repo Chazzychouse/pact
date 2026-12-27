@@ -1,0 +1,623 @@
+namespace pact
+
+// ---------------------------------------------------------------------------
+// Test-only Deliver layers
+// ---------------------------------------------------------------------------
+
+priv layer Deliver.FailStatus(code: u16): Deliver {
+    fn send(_req: DispatchRequest) -> DispatchResult {
+        .Http { status: code, latency_ms: 10, detail: "forced $code" }
+    }
+}
+
+/// Fails with `503` for attempts `< succeed_on_attempt`, then returns `200`.
+priv layer Deliver.FlakyUntil(succeed_on_attempt: i64): Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        if req.attempt_no < succeed_on_attempt {
+            .Http { status: 503, latency_ms: 10, detail: "transient 503" }
+        } else {
+            .Http { status: 200, latency_ms: 10, detail: "" }
+        }
+    }
+}
+
+/// Fails with `503` while `now_ms < recover_at_ms`, then returns `200`.
+priv layer Deliver.OutageUntil(recover_at_ms: u64): Deliver {
+    fn send(req: DispatchRequest) -> DispatchResult {
+        if req.now_ms < recover_at_ms {
+            .Http { status: 503, latency_ms: 5, detail: "outage" }
+        } else {
+            .Http { status: 200, latency_ms: 5, detail: "" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SQLite storage & engine integration tests (in-memory, zero disk/sockets)
+// ---------------------------------------------------------------------------
+
+test "idempotent enqueue deduplicates by endpoint and key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "billing"
+            url: "https://hooks.example.test/billing"
+        }, 1_000)?
+
+        let r1 = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "inv_001"
+            event_type: "invoice.paid"
+            payload: "{\"amount\":4200}"
+        }, 1_000)?
+        assert r1.created
+        assert r1.job.state == "pending"
+
+        let r2 = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "inv_001"
+            event_type: "invoice.paid"
+            payload: "{\"amount\":9999}"
+        }, 1_500)?
+        assert !r2.created
+        assert r2.job.id == r1.job.id
+        assert r2.job.payload == "{\"amount\":4200}"
+
+        let r3 = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "inv_002"
+            event_type: "invoice.paid"
+            payload: "{\"amount\":100}"
+        }, 1_600)?
+        assert r3.created
+        assert r3.job.id != r1.job.id
+    }
+}
+
+test "transient failures retry with backoff and eventually deliver" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Deliver.FlakyUntil(3) } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "orders"
+            url: "https://hooks.example.test/orders"
+            max_attempts: 5
+            base_backoff_ms: 100
+            max_backoff_ms: 2_000
+            cb_failure_threshold: 10
+        }, 0)?
+        let enq = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "ord_1"
+            event_type: "order.created"
+            payload: "{}"
+        }, 0)?
+
+        let rt = RuntimeState.new(7)
+        let t1 = tick(mut rt, 0, 16, 5_000)?
+        assert t1.retried == 1
+        let j1 = get_job(enq.job.id)?
+        assert j1.state == "pending"
+        assert j1.attempts == 1
+        assert j1.next_attempt_at_ms > 0
+
+        let t2 = tick(mut rt, j1.next_attempt_at_ms.to_u64(), 16, 5_000)?
+        assert t2.retried == 1
+        let j2 = get_job(enq.job.id)?
+        assert j2.attempts == 2
+
+        let t3 = tick(mut rt, j2.next_attempt_at_ms.to_u64(), 16, 5_000)?
+        assert t3.delivered == 1
+        let detail = get_job_detail(enq.job.id)?
+        assert detail.job.state == "delivered"
+        assert detail.job.attempts == 3
+        assert detail.attempts.len() == 3
+        assert detail.attempts[0].outcome == "http_retryable"
+        assert detail.attempts[1].outcome == "http_retryable"
+        assert detail.attempts[2].outcome == "delivered"
+    }
+}
+
+test "permanent 4xx dead-letters immediately without tripping circuit breaker" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Deliver.FailStatus(400) } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "strict"
+            url: "https://hooks.example.test/strict"
+            max_attempts: 5
+            cb_failure_threshold: 1
+        }, 0)?
+        let enq = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "bad_payload"
+            event_type: "user.updated"
+            payload: "{\"bad\":true}"
+        }, 0)?
+
+        let rt = RuntimeState.new(1)
+        let rep = tick(mut rt, 0, 16, 5_000)?
+        assert rep.dead_lettered == 1
+        assert rep.cb_trips == 0
+        assert rt.breaker_status(ep.id) == .Closed
+
+        let job = get_job(enq.job.id)?
+        assert job.state == "dead_letter"
+        assert job.attempts == 1
+        assert job.last_status == 400
+    }
+}
+
+test "exhausted retries enter dlq and replay restores delivery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "payments"
+            url: "https://hooks.example.test/payments"
+            max_attempts: 2
+            base_backoff_ms: 50
+            max_backoff_ms: 200
+            cb_failure_threshold: 10
+        }, 0)?
+        let enq = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "pay_99"
+            event_type: "payment.failed"
+            payload: "{}"
+        }, 0)?
+
+        let rt = RuntimeState.new(3)
+        provide { Deliver.FailStatus(503) } {
+            let _ = tick(mut rt, 0, 16, 5_000)?
+            let j1 = get_job(enq.job.id)?
+            assert j1.state == "pending"
+            let _ = tick(mut rt, j1.next_attempt_at_ms.to_u64(), 16, 5_000)?
+        }
+
+        let dlq_jobs = list_dlq(.Some(ep.id), 10)?
+        assert dlq_jobs.len() == 1
+        assert dlq_jobs[0].id == enq.job.id
+        assert dlq_jobs[0].state == "dead_letter"
+
+        let replayed = replay_dlq_job(enq.job.id, 10_000)?
+        assert replayed.state == "pending"
+        assert replayed.attempts == 0
+
+        provide { Deliver.AlwaysOk } {
+            let rep = tick(mut rt, 10_000, 16, 5_000)?
+            assert rep.delivered == 1
+        }
+        let final_job = get_job(enq.job.id)?
+        assert final_job.state == "delivered"
+        assert final_job.attempts == 1
+    }
+}
+
+test "expired in-flight leases are reclaimed for at-least-once recovery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Deliver.AlwaysOk } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "crash-ep"
+            url: "https://hooks.example.test/crash"
+        }, 0)?
+        let enq = enqueue_job(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "crash_1"
+            event_type: "job.run"
+            payload: "{}"
+        }, 0)?
+
+        // Worker 1 claims job with a 2000ms lease and crashes before reporting outcome.
+        let claimed = claim_due_jobs(0, 2_000, 10)?
+        assert claimed.len() == 1
+        assert get_job(enq.job.id)?.state == "in_flight"
+
+        // Before lease expires, tick claims nothing.
+        let rt = RuntimeState.new(1)
+        let before = tick(mut rt, 1_500, 10, 2_000)?
+        assert before.reclaimed == 0
+        assert before.claimed == 0
+
+        // After lease expires at 2000ms, tick reclaims and delivers cleanly.
+        let after = tick(mut rt, 2_000, 10, 2_000)?
+        assert after.reclaimed == 1
+        assert after.delivered == 1
+        assert get_job(enq.job.id)?.state == "delivered"
+    }
+}
+
+test "circuit breaker opens on outage, defers without burning attempts, and recovers" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Deliver.OutageUntil(10_000) } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "outage-ep"
+            url: "https://hooks.example.test/outage"
+            rate_per_sec: 100
+            burst: 100
+            max_attempts: 5
+            base_backoff_ms: 100
+            max_backoff_ms: 1_000
+            cb_failure_threshold: 2
+            cb_open_ms: 5_000
+        }, 0)?
+        for i in 0..4u64 {
+            let _ = enqueue_job(EnqueueReq {
+                endpoint_id: ep.id
+                idempotency_key: "k_$i"
+                event_type: "ping"
+                payload: "{}"
+            }, 0)?
+        }
+
+        let rt = RuntimeState.new(11)
+        // First tick at t=0: first 2 jobs fail 503 -> trips breaker; remaining 2 defer without burning attempts.
+        let r0 = tick(mut rt, 0, 16, 5_000)?
+        assert r0.dispatched == 2
+        assert r0.cb_trips == 1
+        assert r0.deferred_circuit == 2
+        assert rt.breaker_status(ep.id) == .Open
+
+        // Verify deferred jobs still have 0 attempts burned.
+        let j3 = get_job(3)?
+        assert j3.attempts == 0
+
+        // After outage ends at t=10_000 (past open cooldown), half-open probe succeeds and closes circuit.
+        let r1 = tick(mut rt, 10_000, 16, 5_000)?
+        assert r1.delivered >= 1
+        assert rt.breaker_status(ep.id) == .Closed
+    }
+}
+
+test "rate limiter defers excess burst without burning attempts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Deliver.AlwaysOk } {
+        init_schema()?
+        let ep = create_endpoint(CreateEndpointReq {
+            name: "throttled"
+            url: "https://hooks.example.test/throttled"
+            rate_per_sec: 2
+            burst: 2
+        }, 0)?
+        for i in 0..5u64 {
+            let _ = enqueue_job(EnqueueReq {
+                endpoint_id: ep.id
+                idempotency_key: "rl_$i"
+                event_type: "ping"
+                payload: "{}"
+            }, 0)?
+        }
+
+        let rt = RuntimeState.new(1)
+        let r0 = tick(mut rt, 0, 16, 5_000)?
+        assert r0.delivered == 2
+        assert r0.deferred_rate == 3
+
+        // 500ms later at 2 req/s, 1 token refilled.
+        let r1 = tick(mut rt, 500, 16, 5_000)?
+        assert r1.delivered == 1
+        assert r1.deferred_rate == 2
+
+        // 1000ms later, 2 more tokens refilled -> all 5 delivered.
+        let r2 = tick(mut rt, 1_500, 16, 5_000)?
+        assert r2.delivered == 2
+        assert get_stats()?.delivered == 5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Typed HTTP API loopback tests (zero sockets!)
+// ---------------------------------------------------------------------------
+
+test "typed http api round-trip over loopback" {
+    provide {
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        PactApi.Live,
+        PactApi.Http.App,
+        http.Call.Loopback,
+    } {
+        init_schema()?
+        let client = PactApi.Http.Client { base: "http://local" }
+
+        let ep = client.create_endpoint(CreateEndpointReq {
+            name: "stripe"
+            url: "https://api.example.test/stripe"
+        })?
+        assert ep.name == "stripe"
+
+        let eps = client.list_endpoints()?
+        assert eps.len() == 1
+
+        let e1 = client.enqueue_event(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "evt_abc"
+            event_type: "charge.succeeded"
+            payload: "{\"id\":\"ch_1\"}"
+        })?
+        assert e1.created
+
+        let e2 = client.enqueue_event(EnqueueReq {
+            endpoint_id: ep.id
+            idempotency_key: "evt_abc"
+            event_type: "charge.succeeded"
+            payload: "{\"id\":\"ch_1\"}"
+        })?
+        assert !e2.created
+        assert e2.job.id == e1.job.id
+
+        let detail = client.get_job(e1.job.id)?
+        assert detail.job.idempotency_key == "evt_abc"
+        assert detail.attempts.is_empty()
+
+        let st = client.stats()?
+        assert st.endpoints == 1
+        assert st.pending == 1
+
+        let spec = openapi_spec()
+        assert spec.contains("/endpoints")
+        assert spec.contains("/events")
+        assert spec.contains("/dlq")
+        assert spec.contains("/stats")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Virtual-time simulation tests
+// ---------------------------------------------------------------------------
+
+test "virtual-time simulation conserves all jobs across scenarios" {
+    provide { std.sys.Clock.Live } {
+        let outage = run_simulation(SimConfig { scenario: "outage", job_count: 40, seed: 7 })?
+        assert outage.delivered + outage.dead_letter + outage.pending == 40
+        assert outage.duplicates_deduped == 4
+        assert outage.cb_trips >= 1
+        assert outage.delivered > 0
+
+        let crash = run_simulation(SimConfig { scenario: "crash-recovery", job_count: 25, seed: 9 })?
+        assert crash.delivered + crash.dead_letter + crash.pending == 25
+        assert crash.reclaimed_leases == 5
+
+        let rl = run_simulation(SimConfig { scenario: "rate-limit", job_count: 20, seed: 11 })?
+        assert rl.delivered + rl.dead_letter + rl.pending == 20
+        assert rl.rate_deferrals > 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Shrinking property tests (`verify.property`)
+// ---------------------------------------------------------------------------
+
+test "property: exponential backoff is bounded and overflow-safe" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 300, name: "backoff_bounds" }) { mut t =>
+        let base_ms = t.pick(10_000)
+        let max_ms = t.pick(100_000)
+        let attempt = t.pick(64)
+        let seed = t.draw<u64>()
+        let delay = compute_backoff_ms(base_ms, max_ms, attempt, seed)
+        if base_ms == 0 || max_ms == 0 {
+            delay == 0
+        } else {
+            delay <= max_ms
+        }
+    }
+}
+
+test "property: token bucket never exceeds burst or rate conservation" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 250, name: "token_bucket_conservation" }) { mut t =>
+        let rate = t.pick(50) + 1
+        let burst = t.pick(20) + 1
+        let tb = TokenBucket.new(rate, burst, 0)
+        let now_ms: u64 = 0
+        let taken: u64 = 0
+        let steps = t.pick(40) + 1
+        let ok = true
+        for _ in 0..steps {
+            let dt = t.pick(250)
+            now_ms += dt
+            if tb.try_take(now_ms) is .None {
+                taken += 1
+            }
+            if tb.tokens_milli > tb.burst * 1000 {
+                ok = false
+            }
+        }
+        let max_allowed = burst + (rate * now_ms) / 1000
+        ok && taken <= max_allowed
+    }
+}
+
+test "property: circuit breaker invariants hold under arbitrary sequences" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 250, name: "circuit_breaker_invariants" }) { mut t =>
+        let threshold = t.pick(5) + 1
+        let open_ms = (t.pick(5) + 1) * 100
+        let cb = CircuitBreaker.new(threshold, open_ms)
+        let now_ms: u64 = 0
+        let steps = t.pick(50) + 1
+        let ok = true
+        for _ in 0..steps {
+            now_ms += t.pick(300)
+            let op = t.pick(3)
+            if op == 0 {
+                let _ = cb.can_attempt(now_ms)
+            } else if op == 1 {
+                cb.on_success()
+                if cb.status != .Closed || cb.consecutive_failures != 0 || cb.half_open_in_flight {
+                    ok = false
+                }
+            } else {
+                let _ = cb.on_failure(now_ms)
+                if cb.status == .Closed && cb.consecutive_failures >= cb.failure_threshold {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exhaustive finite-state model check (`verify.spec` + `Spec.explore`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DeliveryState {
+    pub state: JobState
+    pub attempts: u64
+    pub max_attempts: u64
+    pub lease_active: bool
+    pub delivered_count: u64
+    pub dlq_by_transient: bool
+    pub replayed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeliveryAction {
+    EnqueueDuplicate
+    Claim
+    DeliverOk
+    DeliverTransientFail
+    DeliverPermanentFail
+    DeferControl
+    LeaseExpire
+    ReplayDlq
+}
+
+@derive(Copy)
+priv struct DeliveryModel {
+    pub max_attempts: u64
+}
+
+impl verify.Model<DeliveryState, DeliveryAction> for DeliveryModel {
+    fn init(m: DeliveryModel, mut out: Vec<DeliveryState>) {
+        out.push(DeliveryState {
+            state: .Pending
+            attempts: 0
+            max_attempts: m.max_attempts
+            lease_active: false
+            delivered_count: 0
+            dlq_by_transient: false
+            replayed: false
+        })
+    }
+
+    fn actions(_m: DeliveryModel, s: DeliveryState, mut out: Vec<DeliveryAction>) {
+        out.push(.EnqueueDuplicate)
+        match s.state {
+            .Pending => {
+                out.push(.Claim)
+            }
+            .InFlight => {
+                out.push(.DeliverOk)
+                out.push(.DeliverTransientFail)
+                out.push(.DeliverPermanentFail)
+                out.push(.DeferControl)
+                out.push(.LeaseExpire)
+            }
+            .DeadLetter => {
+                if !s.replayed {
+                    out.push(.ReplayDlq)
+                }
+            }
+            .Delivered => ()
+        }
+    }
+
+    fn step(_m: DeliveryModel, s: DeliveryState, a: DeliveryAction) -> Option<DeliveryState> {
+        match a {
+            .EnqueueDuplicate => .Some(s)
+            .Claim => {
+                if s.state != .Pending { return .None }
+                .Some(DeliveryState { state: .InFlight, lease_active: true, ..s })
+            }
+            .DeliverOk => {
+                if s.state != .InFlight { return .None }
+                let next_att = s.attempts + 1
+                .Some(DeliveryState {
+                    state: .Delivered
+                    attempts: next_att
+                    lease_active: false
+                    delivered_count: s.delivered_count + 1
+                    dlq_by_transient: false
+                    ..s
+                })
+            }
+            .DeliverTransientFail => {
+                if s.state != .InFlight { return .None }
+                let next_att = s.attempts + 1
+                if next_att >= s.max_attempts {
+                    .Some(DeliveryState {
+                        state: .DeadLetter
+                        attempts: next_att
+                        lease_active: false
+                        dlq_by_transient: true
+                        ..s
+                    })
+                } else {
+                    .Some(DeliveryState {
+                        state: .Pending
+                        attempts: next_att
+                        lease_active: false
+                        ..s
+                    })
+                }
+            }
+            .DeliverPermanentFail => {
+                if s.state != .InFlight { return .None }
+                let next_att = s.attempts + 1
+                .Some(DeliveryState {
+                    state: .DeadLetter
+                    attempts: next_att
+                    lease_active: false
+                    dlq_by_transient: false
+                    ..s
+                })
+            }
+            .DeferControl => {
+                if s.state != .InFlight { return .None }
+                .Some(DeliveryState { state: .Pending, lease_active: false, ..s })
+            }
+            .LeaseExpire => {
+                if s.state != .InFlight || !s.lease_active { return .None }
+                .Some(DeliveryState { state: .Pending, lease_active: false, ..s })
+            }
+            .ReplayDlq => {
+                if s.state != .DeadLetter || s.replayed { return .None }
+                .Some(DeliveryState {
+                    state: .Pending
+                    attempts: 0
+                    lease_active: false
+                    dlq_by_transient: false
+                    replayed: true
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: DeliveryModel, s: DeliveryState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Never exceed max_attempts.
+        if s.attempts > s.max_attempts {
+            broken.push(verify.FailureId.invariant("attempts_bounded", .Custom("attempts > max_attempts")))
+        }
+        // Invariant 2: Once Delivered, never delivered more than once (terminal absorbing state).
+        if s.delivered_count > 1 {
+            broken.push(verify.FailureId.invariant("single_terminal_delivery", .Custom("delivered_count > 1")))
+        }
+        // Invariant 3: Delivered state always has delivered_count == 1 and no active lease.
+        if s.state == .Delivered && (s.delivered_count != 1 || s.lease_active) {
+            broken.push(verify.FailureId.invariant("delivered_consistent", .Custom("bad delivered state")))
+        }
+        // Invariant 4: Transient failures never dead-letter before max_attempts are exhausted.
+        if s.state == .DeadLetter && s.dlq_by_transient && s.attempts < s.max_attempts {
+            broken.push(verify.FailureId.invariant("no_premature_dlq", .Custom("premature transient dlq")))
+        }
+        // Invariant 5: Lease flag is true iff state == InFlight.
+        if (s.state == .InFlight) != s.lease_active {
+            broken.push(verify.FailureId.invariant("lease_matches_inflight", .Custom("lease flag mismatch")))
+        }
+    }
+}
+
+test "model check: delivery lifecycle invariants hold across all reachable states" {
+    let sp = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { max_attempts: 3 })
+    let space = sp.explore(verify.ExploreOptions { name: "pact_delivery_lifecycle" })
+    assert space.is_exhausted()
+    assert space.states_len() >= 10
+}

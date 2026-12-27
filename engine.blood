@@ -1,0 +1,393 @@
+namespace pact
+
+/// Mutable in-memory control plane for per-endpoint rate limiters and circuit breakers.
+pub struct RuntimeState {
+    pub buckets: Map<i64, TokenBucket>
+    pub breakers: Map<i64, CircuitBreaker>
+    pub seed: u64
+    pub cb_trips: u64
+    pub cb_deferrals: u64
+    pub rate_deferrals: u64
+    pub reclaimed_leases: u64
+    pub dispatched: u64
+    pub delivered: u64
+    pub retried: u64
+    pub dead_lettered: u64
+}
+
+pub fn RuntimeState.new(seed: u64 = 1) -> RuntimeState {
+    RuntimeState {
+        buckets: Map.new()
+        breakers: Map.new()
+        seed
+        cb_trips: 0
+        cb_deferrals: 0
+        rate_deferrals: 0
+        reclaimed_leases: 0
+        dispatched: 0
+        delivered: 0
+        retried: 0
+        dead_lettered: 0
+    }
+}
+
+pub fn RuntimeState.breaker_status(rt: RuntimeState, endpoint_id: i64) -> CircuitStatus {
+    match rt.breakers.get_view(endpoint_id) {
+        .Some(cb) => cb.status
+        .None => .Closed
+    }
+}
+
+@derive(Eq, Show)
+pub struct TickReport {
+    pub reclaimed: u64
+    pub claimed: u64
+    pub dispatched: u64
+    pub delivered: u64
+    pub retried: u64
+    pub dead_lettered: u64
+    pub deferred_circuit: u64
+    pub deferred_rate: u64
+    pub cb_trips: u64
+}
+
+priv fn ensure_controls(mut rt: RuntimeState, ep: Endpoint, now_ms: u64) {
+    if !rt.buckets.contains(ep.id) {
+        let rate = if ep.rate_per_sec < 0 { 0 } else { ep.rate_per_sec.to_u64() }
+        let burst = if ep.burst < 1 { 1 } else { ep.burst.to_u64() }
+        rt.buckets.insert(ep.id, TokenBucket.new(rate, burst, now_ms))
+    }
+    if !rt.breakers.contains(ep.id) {
+        let thresh = if ep.cb_failure_threshold < 1 { 1 } else { ep.cb_failure_threshold.to_u64() }
+        let open_ms = if ep.cb_open_ms < 1 { 1000 } else { ep.cb_open_ms.to_u64() }
+        rt.breakers.insert(ep.id, CircuitBreaker.new(thresh, open_ms))
+    }
+}
+
+/// Runs one deterministic delivery tick:
+/// 1. Reclaims expired in-flight leases (crash recovery).
+/// 2. Claims due pending jobs up to `batch_limit`.
+/// 3. Enforces per-endpoint circuit breaker and token-bucket rate limit (deferring without burning attempts).
+/// 4. Dispatches via the `Deliver` service and persists outcome/backoff/DLQ transitions.
+pub fn tick(
+    mut rt: RuntimeState,
+    now_ms: u64,
+    batch_limit: u64 = 64,
+    lease_ms: u64 = 30_000,
+) -> TickReport needs { sql.Db, Deliver } fails { PactError } {
+    let reclaimed = reclaim_expired_leases(now_ms)?
+    rt.reclaimed_leases += reclaimed
+    let jobs = claim_due_jobs(now_ms, lease_ms, batch_limit)?
+    let claimed_count = jobs.len()
+
+    let dispatched: u64 = 0
+    let delivered: u64 = 0
+    let retried: u64 = 0
+    let dead_lettered: u64 = 0
+    let deferred_circuit: u64 = 0
+    let deferred_rate: u64 = 0
+    let cb_trips: u64 = 0
+
+    for job in move jobs {
+        let ep = get_endpoint(job.endpoint_id)?
+        ensure_controls(mut rt, ep, now_ms)
+
+        let cb = rt.breakers.lookup(ep.id) ?? CircuitBreaker.new(3, 10_000)
+        if cb.can_attempt(now_ms) is .Some(wait_ms) {
+            rt.breakers.insert(ep.id, cb)
+            defer_job(job.id, now_ms + wait_ms, "circuit breaker open", now_ms)?
+            deferred_circuit += 1
+            rt.cb_deferrals += 1
+            continue
+        }
+        rt.breakers.insert(ep.id, cb)
+
+        let tb = rt.buckets.lookup(ep.id) ?? TokenBucket.new(10, 20, now_ms)
+        if tb.try_take(now_ms) is .Some(wait_ms) {
+            rt.buckets.insert(ep.id, tb)
+            // Release half-open probe slot if we deferred on rate limit before dispatching.
+            let cb_reset = rt.breakers.lookup(ep.id) ?? CircuitBreaker.new(3, 10_000)
+            if cb_reset.status is .HalfOpen {
+                cb_reset.half_open_in_flight = false
+                rt.breakers.insert(ep.id, cb_reset)
+            }
+            defer_job(job.id, now_ms + wait_ms, "rate limited", now_ms)?
+            deferred_rate += 1
+            rt.rate_deferrals += 1
+            continue
+        }
+        rt.buckets.insert(ep.id, tb)
+
+        let next_attempt_no = job.attempts + 1
+        let timeout_ms = if ep.timeout_ms < 1 { 5000 } else { ep.timeout_ms.to_u64() }
+        let res = Deliver.send(DispatchRequest {
+            job_id: job.id
+            attempt_no: next_attempt_no
+            url: ep.url
+            event_type: job.event_type
+            idempotency_key: job.idempotency_key
+            payload: job.payload
+            timeout_ms
+            now_ms
+        })
+        dispatched += 1
+        rt.dispatched += 1
+
+        let outcome: AttemptOutcome = .TransportError
+        let status_code: i64 = 0
+        let detail: str = ""
+        let latency_ms: u64 = 0
+
+        match res {
+            .Http { status, latency_ms: lat, detail: det } => {
+                outcome = classify_http_status(status)
+                status_code = status.to_i64()
+                detail = if det.is_empty() && !(outcome is .Delivered) { "HTTP $status" } else { det }
+                latency_ms = lat
+            }
+            .Timeout { latency_ms: lat } => {
+                outcome = .Timeout
+                status_code = 0
+                detail = "delivery timed out after ${lat}ms"
+                latency_ms = lat
+            }
+            .Transport { detail: det, latency_ms: lat } => {
+                outcome = .TransportError
+                status_code = 0
+                detail = det
+                latency_ms = lat
+            }
+        }
+
+        let cb_after = rt.breakers.lookup(ep.id) ?? CircuitBreaker.new(3, 10_000)
+        match outcome {
+            .Delivered => {
+                cb_after.on_success()
+                rt.breakers.insert(ep.id, cb_after)
+                record_delivery_success(job.id, next_attempt_no, status_code, now_ms, latency_ms)?
+                delivered += 1
+                rt.delivered += 1
+            }
+            .HttpPermanent => {
+                // 4xx client errors indicate payload/contract rejection, not downstream outage.
+                if cb_after.status is .HalfOpen {
+                    cb_after.on_success()
+                }
+                rt.breakers.insert(ep.id, cb_after)
+                record_delivery_dead_letter(job.id, next_attempt_no, outcome, status_code, detail, now_ms, latency_ms)?
+                dead_lettered += 1
+                rt.dead_lettered += 1
+            }
+            _ => {
+                let tripped = cb_after.on_failure(now_ms + latency_ms)
+                rt.breakers.insert(ep.id, cb_after)
+                if tripped {
+                    cb_trips += 1
+                    rt.cb_trips += 1
+                }
+                if next_attempt_no >= job.max_attempts {
+                    record_delivery_dead_letter(job.id, next_attempt_no, outcome, status_code, detail, now_ms, latency_ms)?
+                    dead_lettered += 1
+                    rt.dead_lettered += 1
+                } else {
+                    let base_ms = if ep.base_backoff_ms < 0 { 0 } else { ep.base_backoff_ms.to_u64() }
+                    let max_ms = if ep.max_backoff_ms < 0 { 0 } else { ep.max_backoff_ms.to_u64() }
+                    let backoff = compute_backoff_ms(
+                        base_ms,
+                        max_ms,
+                        (next_attempt_no - 1).to_u64(),
+                        rt.seed ^ job.id.to_u64(),
+                    )
+                    let next_at = now_ms + latency_ms + backoff
+                    record_delivery_retry(job.id, next_attempt_no, outcome, status_code, detail, next_at, now_ms, latency_ms)?
+                    retried += 1
+                    rt.retried += 1
+                }
+            }
+        }
+    }
+
+    TickReport {
+        reclaimed
+        claimed: claimed_count
+        dispatched
+        delivered
+        retried
+        dead_lettered
+        deferred_circuit
+        deferred_rate
+        cb_trips
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimConfig {
+    pub scenario: str = "outage"
+    pub job_count: u64 = 60
+    pub seed: u64 = 42
+    pub rate_per_sec: i64 = 20
+    pub burst: i64 = 10
+    pub max_attempts: i64 = 5
+    pub base_backoff_ms: i64 = 500
+    pub max_backoff_ms: i64 = 8_000
+    pub cb_failure_threshold: i64 = 3
+    pub cb_open_ms: i64 = 4_000
+    pub max_virtual_ms: u64 = 600_000
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimReport {
+    pub scenario: str
+    pub seed: u64
+    pub jobs_enqueued: u64
+    pub duplicates_deduped: u64
+    pub delivered: i64
+    pub dead_letter: i64
+    pub pending: i64
+    pub total_attempts: i64
+    pub dispatched: u64
+    pub retried: u64
+    pub cb_trips: u64
+    pub cb_deferrals: u64
+    pub final_circuit: str
+    pub rate_deferrals: u64
+    pub reclaimed_leases: u64
+    pub virtual_elapsed_ms: u64
+    pub wall_elapsed_us: u64
+    pub ticks: u64
+}
+
+priv fn chaos_for_scenario(cfg: SimConfig) -> ChaosConfig {
+    match cfg.scenario {
+        "flaky" => ChaosConfig {
+            seed: cfg.seed
+            fail_503_pct: 35
+            fail_429_pct: 15
+            fail_400_pct: 5
+            timeout_pct: 10
+        }
+        "outage" => ChaosConfig {
+            seed: cfg.seed
+            fail_503_pct: 10
+            outage_start_ms: 1_000
+            outage_end_ms: 12_000
+        }
+        "rate-limit" => ChaosConfig {
+            seed: cfg.seed
+            fail_429_pct: 10
+        }
+        "crash-recovery" => ChaosConfig {
+            seed: cfg.seed
+            fail_503_pct: 15
+        }
+        _ => ChaosConfig {
+            seed: cfg.seed
+            fail_503_pct: 20
+            outage_start_ms: 2_000
+            outage_end_ms: 8_000
+        }
+    }
+}
+
+/// Runs a complete virtual-time simulation using in-memory SQLite + `Deliver.Chaos` (zero wall-clock sleeps).
+pub fn run_simulation(cfg: SimConfig) -> SimReport needs { std.sys.Clock } fails { PactError } {
+    let wall_start = std.sys.Clock.now()
+    let chaos = chaos_for_scenario(cfg)
+
+    let res: Result<SimReport, PactError> = try {
+        provide { sql.sqlite.Memory, Deliver.Chaos(chaos) } {
+            try {
+                init_schema()?
+                let rate = if cfg.scenario == "rate-limit" { 4 } else { cfg.rate_per_sec }
+                let burst = if cfg.scenario == "rate-limit" { 4 } else { cfg.burst }
+                let ep = create_endpoint(CreateEndpointReq {
+                    name: "sim-target"
+                    url: "https://webhooks.example.test/events"
+                    rate_per_sec: rate
+                    burst
+                    max_attempts: cfg.max_attempts
+                    base_backoff_ms: cfg.base_backoff_ms
+                    max_backoff_ms: cfg.max_backoff_ms
+                    timeout_ms: 2_000
+                    cb_failure_threshold: cfg.cb_failure_threshold
+                    cb_open_ms: cfg.cb_open_ms
+                }, 0)?
+
+                let dups: u64 = 0
+                for i in 0..cfg.job_count {
+                    let ts = i * 50
+                    let key = "evt-${i}"
+                    let _ = enqueue_job(EnqueueReq {
+                        endpoint_id: ep.id
+                        idempotency_key: key.clone()
+                        event_type: "invoice.paid"
+                        payload: "{\"seq\":$i}"
+                    }, ts)?
+                    // Inject 10% duplicate ingest events to verify idempotency under load.
+                    if i % 10 == 0 {
+                        let dup = enqueue_job(EnqueueReq {
+                            endpoint_id: ep.id
+                            idempotency_key: key
+                            event_type: "invoice.paid"
+                            payload: "{\"seq\":$i}"
+                        }, ts)?
+                        if !dup.created {
+                            dups += 1
+                        }
+                    }
+                }
+
+                // In crash-recovery scenario, simulate a worker claiming 5 due jobs and crashing before reporting.
+                if cfg.scenario == "crash-recovery" {
+                    let _ = claim_due_jobs(500, 5_000, 5)?
+                }
+
+                let rt = RuntimeState.new(cfg.seed)
+                let now_ms: u64 = 0
+                let ticks: u64 = 0
+
+                loop {
+                    let rep = tick(mut rt, now_ms, 16, 5_000)?
+                    ticks += 1
+                    let next = next_wake_ms()?
+                    let .Some(wake) = next else { break }
+                    if wake > cfg.max_virtual_ms || ticks >= 50_000 {
+                        break
+                    }
+                    let advance = if wake > now_ms { wake } else { now_ms + 10 }
+                    now_ms = advance
+                    // Ensure progress when jobs were deferred at the exact same timestamp.
+                    if rep.claimed == 0 && wake <= now_ms {
+                        now_ms += 10
+                    }
+                }
+
+                let stats = get_stats()?
+                let wall_us = (std.sys.Clock.now() - wall_start) / 1_000
+                SimReport {
+                    scenario: cfg.scenario.clone()
+                    seed: cfg.seed
+                    jobs_enqueued: cfg.job_count
+                    duplicates_deduped: dups
+                    delivered: stats.delivered
+                    dead_letter: stats.dead_letter
+                    pending: stats.pending
+                    total_attempts: stats.total_attempts
+                    dispatched: rt.dispatched
+                    retried: rt.retried
+                    cb_trips: rt.cb_trips
+                    cb_deferrals: rt.cb_deferrals
+                    final_circuit: rt.breaker_status(ep.id).as_str()
+                    rate_deferrals: rt.rate_deferrals
+                    reclaimed_leases: rt.reclaimed_leases
+                    virtual_elapsed_ms: now_ms
+                    wall_elapsed_us: wall_us
+                    ticks
+                }
+            }
+        }
+    } catch {
+        e => fail storage_err(e)
+    }
+    res?
+}

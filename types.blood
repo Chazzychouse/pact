@@ -1,0 +1,187 @@
+namespace pact
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JobState {
+    Pending
+    InFlight
+    Delivered
+    DeadLetter
+}
+
+pub fn JobState.as_str(s: JobState) -> str {
+    match s {
+        .Pending => "pending"
+        .InFlight => "in_flight"
+        .Delivered => "delivered"
+        .DeadLetter => "dead_letter"
+    }
+}
+
+pub fn JobState.parse(raw: str) -> JobState fails { PactError } {
+    match raw {
+        "pending" => .Pending
+        "in_flight" => .InFlight
+        "delivered" => .Delivered
+        "dead_letter" => .DeadLetter
+        _ => fail .InvalidState { detail: "unknown job state: $raw" }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircuitStatus {
+    Closed
+    Open
+    HalfOpen
+}
+
+pub fn CircuitStatus.as_str(s: CircuitStatus) -> str {
+    match s {
+        .Closed => "closed"
+        .Open => "open"
+        .HalfOpen => "half_open"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttemptOutcome {
+    Delivered
+    HttpRetryable
+    HttpPermanent
+    Timeout
+    TransportError
+    RateLimited
+    CircuitOpen
+}
+
+pub fn AttemptOutcome.as_str(o: AttemptOutcome) -> str {
+    match o {
+        .Delivered => "delivered"
+        .HttpRetryable => "http_retryable"
+        .HttpPermanent => "http_permanent"
+        .Timeout => "timeout"
+        .TransportError => "transport_error"
+        .RateLimited => "rate_limited"
+        .CircuitOpen => "circuit_open"
+    }
+}
+
+@derive(Eq, Show)
+pub enum PactError {
+    NotFound { detail: str }
+    InvalidInput { detail: str }
+    InvalidState { detail: str }
+    Storage { detail: str }
+    Transport { detail: str }
+}
+
+impl http.Status for PactError {
+    fn status(e: PactError) -> u16 {
+        match e {
+            .NotFound { .. } => 404
+            .InvalidInput { .. } => 400
+            .InvalidState { .. } => 409
+            .Storage { .. } => 500
+            .Transport { .. } => 502
+        }
+    }
+}
+
+pub fn storage_err(e: sql.Error) -> PactError {
+    .Storage { detail: "$e" }
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Endpoint {
+    pub id: i64
+    pub name: str
+    pub url: str
+    pub rate_per_sec: i64
+    pub burst: i64
+    pub max_attempts: i64
+    pub base_backoff_ms: i64
+    pub max_backoff_ms: i64
+    pub timeout_ms: i64
+    pub cb_failure_threshold: i64
+    pub cb_open_ms: i64
+    pub created_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateEndpointReq {
+    pub name: str
+    pub url: str
+    pub rate_per_sec: i64 = 10
+    pub burst: i64 = 20
+    pub max_attempts: i64 = 5
+    pub base_backoff_ms: i64 = 500
+    pub max_backoff_ms: i64 = 30_000
+    pub timeout_ms: i64 = 5_000
+    pub cb_failure_threshold: i64 = 3
+    pub cb_open_ms: i64 = 10_000
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Job {
+    pub id: i64
+    pub endpoint_id: i64
+    pub idempotency_key: str
+    pub event_type: str
+    pub payload: str
+    pub state: str
+    pub attempts: i64
+    pub max_attempts: i64
+    pub next_attempt_at_ms: i64
+    pub lease_until_ms: i64
+    pub last_status: i64
+    pub last_error: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+    pub delivered_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueReq {
+    pub endpoint_id: i64
+    pub idempotency_key: str
+    pub event_type: str
+    pub payload: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueResp {
+    pub job: Job
+    pub created: bool
+}
+
+@derive(std.Json, Eq, Show, sql.Row)
+pub struct Attempt {
+    pub id: i64
+    pub job_id: i64
+    pub attempt_no: i64
+    pub outcome: str
+    pub http_status: i64
+    pub detail: str
+    pub started_at_ms: i64
+    pub duration_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobDetail {
+    pub job: Job
+    pub attempts: Vec<Attempt>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Stats {
+    pub endpoints: i64
+    pub pending: i64
+    pub in_flight: i64
+    pub delivered: i64
+    pub dead_letter: i64
+    pub total_attempts: i64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ReplayAllResp {
+    pub replayed: u64
+}
